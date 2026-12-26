@@ -469,8 +469,9 @@ daily["rain"] = dm.groupby("rain_day")["rain"].sum(min_count=1).reindex(daily.in
 daytime = dm[dm["t_local"].dt.hour.between(7, 19)]
 cloud_day = daytime.groupby("day")["cloud"].mean()
 daily["cloud"] = cloud_day.reindex(daily.index).fillna(dm.groupby("day")["cloud"].mean())
-daily = daily[daily["n"] >= 2]
 today = now_local.normalize()
+# a day needs 3 of its 4 six-hourly steps, except today (already under way)
+daily = daily[(daily["n"] >= 3) | ((daily.index == today) & (daily["n"] >= 1))]
 cards = []
 for day, r in daily.iterrows():
     rain = 0.0 if pd.isna(r["rain"]) else r["rain"]
