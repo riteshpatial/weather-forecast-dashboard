@@ -1,5 +1,7 @@
 # Weather forecast ETL + dashboard
 
+**Live dashboard:** https://riteshpatial-weather.streamlit.app
+
 Downloads point forecasts for the stations in `stations.json` from two global
 weather models, stores them as Parquet, and shows them in a Streamlit
 dashboard.
