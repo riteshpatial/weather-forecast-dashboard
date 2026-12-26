@@ -1,0 +1,6 @@
+# Dashboard (this is what Streamlit Community Cloud installs)
+streamlit>=1.46
+altair>=5.4
+pandas>=2.2
+numpy>=2.0
+pyarrow>=18

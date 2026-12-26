@@ -1,0 +1,7 @@
+# ETL (weather_etl.py) - also needed for the dashboard's "Update data" button
+-r requirements.txt
+herbie-data>=2025.7
+eccodes>=2.40      # ships its own ecCodes binary; do NOT also install "eccodes-python"
+cfgrib>=0.9.15
+xarray>=2025.1
+requests>=2.31
