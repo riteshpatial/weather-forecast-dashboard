@@ -1,7 +1,8 @@
 """
 Weather forecast ETL.
 
-Extracts point forecasts (2 m temperature, 10 m wind speed, precipitation)
+Extracts point forecasts (2 m temperature, 10 m wind speed and gusts,
+precipitation, total cloud cover, 2 m relative humidity)
 for every station in stations.json from two global NWP models and stores
 them as Parquet:
 
@@ -52,8 +53,11 @@ ICON_META_URL = "https://api.open-meteo.com/data/dwd_icon/static/meta.json"
 
 COLUMNS = [
     "model", "station_id", "run_time", "valid_time", "lead_hours", "lead_day",
-    "temperature_c", "wind_speed_ms", "precipitation_mm", "grid_lat", "grid_lon",
+    "temperature_c", "wind_speed_ms", "wind_gust_ms", "precipitation_mm",
+    "cloud_cover_pct", "humidity_pct", "grid_lat", "grid_lon",
 ]
+VALUE_COLUMNS = ["temperature_c", "wind_speed_ms", "wind_gust_ms", "precipitation_mm",
+                 "cloud_cover_pct", "humidity_pct"]
 
 log = logging.getLogger("weather_etl")
 
@@ -100,7 +104,10 @@ def latest_gfs_run(max_days, lookback_runs=6):
 
 
 def _gfs_search(fxx):
-    search = ":(?:TMP:2 m above ground|UGRD:10 m above ground|VGRD:10 m above ground"
+    search = (":(?:TMP:2 m above ground|UGRD:10 m above ground|VGRD:10 m above ground"
+              "|RH:2 m above ground|GUST:surface"
+              # instantaneous total cloud (not the "N-M hour ave" field)
+              "|TCDC:entire atmosphere:(?:anl|[0-9]+ hour fcst)")
     if fxx > 0:  # precip bucket accumulated over the previous STEP_HOURS
         search += f"|APCP:surface:{fxx - STEP_HOURS}-{fxx} hour acc"
     return search + ")"
@@ -150,6 +157,12 @@ def _gfs_extract(H, lats, lons):
                 out["wind_speed_ms"] = np.hypot(p["u10"].values, p["v10"].values)
             if "tp" in p:
                 out["precipitation_mm"] = p["tp"].values  # kg m-2 == mm
+            if "gust" in p:
+                out["wind_gust_ms"] = p["gust"].values
+            if "tcc" in p:
+                out["cloud_cover_pct"] = p["tcc"].values
+            if "r2" in p:
+                out["humidity_pct"] = p["r2"].values
             ds.close()
         return out
     finally:
@@ -187,16 +200,12 @@ def fetch_gfs(stations, max_days, run, workers=GFS_WORKERS):
     rows = []
     for st in steps:
         for i, s in enumerate(stations):
-            rows.append({
-                "station_id": s["station_id"],
-                "valid_time": st["valid_time"],
-                "lead_hours": st["fxx"],
-                "temperature_c": st.get("temperature_c", np.full(n, np.nan))[i],
-                "wind_speed_ms": st.get("wind_speed_ms", np.full(n, np.nan))[i],
-                "precipitation_mm": st.get("precipitation_mm", np.full(n, np.nan))[i],
-                "grid_lat": st["grid_lat"][i],
-                "grid_lon": st["grid_lon"][i],
-            })
+            row = {"station_id": s["station_id"], "valid_time": st["valid_time"],
+                   "lead_hours": st["fxx"], "grid_lat": st["grid_lat"][i],
+                   "grid_lon": st["grid_lon"][i]}
+            for c in VALUE_COLUMNS:
+                row[c] = st.get(c, np.full(n, np.nan))[i]
+            rows.append(row)
     return pd.DataFrame(rows)
 
 
@@ -215,7 +224,8 @@ def fetch_icon(stations, max_days, run):
     params = {
         "latitude": ",".join(str(s["lat"]) for s in stations),
         "longitude": ",".join(str(s["lon"]) for s in stations),
-        "hourly": "temperature_2m,precipitation,wind_speed_10m",
+        "hourly": ("temperature_2m,precipitation,wind_speed_10m,wind_gusts_10m,"
+                   "cloud_cover,relative_humidity_2m"),
         "models": "icon_global",
         "wind_speed_unit": "ms",
         "timezone": "UTC",
@@ -244,6 +254,9 @@ def fetch_icon(stations, max_days, run):
             "temperature_c": h["temperature_2m"].reindex(targets).values,
             "wind_speed_ms": h["wind_speed_10m"].reindex(targets).values,
             "precipitation_mm": precip.reindex(targets).values,
+            "wind_gust_ms": h["wind_gusts_10m"].reindex(targets).values,
+            "cloud_cover_pct": h["cloud_cover"].reindex(targets).values,
+            "humidity_pct": h["relative_humidity_2m"].reindex(targets).values,
             "grid_lat": loc["latitude"],
             "grid_lon": loc["longitude"],
         })
@@ -267,7 +280,7 @@ def finalize(df, model, run, max_days):
         df[c] = df[c].astype("datetime64[us, UTC]")
     df = df[df["lead_hours"].between(0, max_days * 24)]
     df["lead_day"] = df["lead_hours"] // 24
-    for c in ["temperature_c", "wind_speed_ms", "precipitation_mm"]:
+    for c in VALUE_COLUMNS:
         df[c] = df[c].astype(float).round(2)
     return df[COLUMNS].sort_values(["station_id", "valid_time"]).reset_index(drop=True)
 

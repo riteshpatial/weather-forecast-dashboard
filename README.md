@@ -11,8 +11,10 @@ dashboard.
 | GFS (NOAA, 0.25°) | GRIB2 subsets from AWS via [Herbie](https://herbie.readthedocs.io) | 7 days | 6 h |
 | ICON (DWD, global) | [Open-Meteo](https://open-meteo.com) API (Herbie has no ICON) | 5 days | 6 h |
 
-Variables: 2 m temperature, 10 m wind speed, and precipitation (mm over the
-6 h before `valid_time`; empty at lead 0).
+Variables: 2 m temperature, 10 m wind speed and gusts, precipitation (mm over
+the 6 h before `valid_time`; empty at lead 0), total cloud cover, and 2 m
+relative humidity. There are 8 cities: New York, New Delhi, Mumbai, London,
+Dubai, Singapore, Tokyo and Sydney.
 
 ```
 weather_etl.py ──► weather_data/<MODEL>/<STATION>/<YYYYMMDD_HHZ>/forecast.parquet ──► dashboard.py
@@ -55,11 +57,14 @@ A run that is already stored for every station is skipped. A GFS run takes
 
 ## Dashboard
 
-- Station, model, run and unit (°C/°F, m/s / km/h) controls in the sidebar
-- Current conditions, the next 24 h, and the GFS–ICON temperature spread
-- 7-day outlook cards
-- Temperature, wind and rain charts with hover values, in the station's local
-  time
+- Location (shareable as `?station=STN004`), model, run and unit (°C/°F,
+  m/s / km/h) controls in the sidebar
+- Current conditions (with gusts and humidity), the next 24 h, and the
+  GFS–ICON temperature spread
+- 7-day outlook cards with an icon from rain, gusts and daytime cloud cover
+- An "All locations" table
+- Temperature, wind and gust, rain, and cloud and humidity charts with hover
+  values, in the station's local time
 - Data table with CSV download
 - **Update data** runs the ETL. It is hidden on the hosted app, where GitHub
   Actions refreshes the data (or set `WEATHER_READONLY=1`).
@@ -80,7 +85,7 @@ A run that is already stored for every station is skipped. A GFS run takes
 | model, station_id | identifiers |
 | run_time, valid_time | model start time and forecast time (UTC) |
 | lead_hours, lead_day | hours / whole days after `run_time` |
-| temperature_c, wind_speed_ms, precipitation_mm | forecast values |
+| temperature_c, wind_speed_ms, wind_gust_ms, precipitation_mm, cloud_cover_pct, humidity_pct | forecast values |
 | grid_lat, grid_lon | model grid point used (nearest to the station) |
 
 ## Adding a station

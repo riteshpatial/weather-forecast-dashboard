@@ -45,18 +45,27 @@ st.set_page_config(page_title="Weather forecasts", page_icon="🌦️", layout="
 
 
 # ------------------------------------------------------------------ data ----
-@st.cache_data(ttl=300)
-def load_forecasts():
+def file_signature(paths):
+    """Changes whenever a file is added, removed or rewritten -> busts the cache."""
+    stats = [f.stat() for f in paths if f.exists()]
+    return len(stats), max((s.st_mtime_ns for s in stats), default=0)
+
+
+@st.cache_data(ttl=3600)
+def load_forecasts(signature=None):
     frames = [pd.read_parquet(p) for p in DATA_DIR.glob("*/*/*/forecast.parquet")]
     if not frames:
         return pd.DataFrame()
     df = pd.concat(frames, ignore_index=True)
+    for c in ["wind_gust_ms", "cloud_cover_pct", "humidity_pct"]:
+        if c not in df:  # runs stored before these variables were added
+            df[c] = np.nan
     df["run"] = df["run_time"].dt.strftime("%Y-%m-%d %HZ")
     return df
 
 
-@st.cache_data(ttl=300)
-def load_stations():
+@st.cache_data(ttl=3600)
+def load_stations(signature=None):
     with open(STATIONS_FILE, encoding="utf-8") as f:
         return {s["station_id"]: s for s in json.load(f)}
 
@@ -108,17 +117,25 @@ def fmt_age(hours):
     return f"{hours / 24:.0f} days ago"
 
 
-def day_icon(rain, tmax, wind_max, wind_unit):
-    windy = wind_max >= (10 if wind_unit == "m/s" else 36)
-    if rain >= 1 and tmax <= (1 if TEMP_UNIT == "°C" else 34):
+def condition(rain_mm, tmax_c, gust_ms, cloud_pct, night=False):
+    """Icon + label from SI values: rain decides first, then wind, then cloud."""
+    if rain_mm >= 1 and tmax_c <= 1:
         return "🌨️", "Snow likely"
-    if rain >= 10:
+    if rain_mm >= 10:
         return "🌧️", "Heavy rain"
-    if rain >= 1:
+    if rain_mm >= 1:
         return "🌦️", "Showers"
-    if windy:
+    if not pd.isna(gust_ms) and gust_ms >= 15:  # ~54 km/h
         return "💨", "Windy"
-    return "🌤️", "Dry"
+    if pd.isna(cloud_pct):
+        return "🌤️", "Dry"
+    if cloud_pct < 20:
+        return ("🌙", "Clear") if night else ("☀️", "Sunny")
+    if cloud_pct < 50:
+        return ("🌙", "Mostly clear") if night else ("🌤️", "Mostly sunny")
+    if cloud_pct < 80:
+        return "⛅", "Partly cloudy"
+    return "☁️", "Cloudy"
 
 
 # ---------------------------------------------------------------- charts ----
@@ -131,9 +148,9 @@ def x_enc(field, domain, t):
                                tickColor=t["axis"], labelPadding=6, labelFontSize=12))
 
 
-def y_enc(field, unit, t, zero=False):
-    return alt.Y(f"{field}:Q", title=unit,
-                 scale=alt.Scale(zero=zero, nice=True),
+def y_enc(field, unit, t, zero=False, domain=None):
+    scale = (alt.Scale(domain=domain) if domain else alt.Scale(zero=zero, nice=True))
+    return alt.Y(f"{field}:Q", title=unit, scale=scale,
                  axis=alt.Axis(grid=True, gridColor=t["grid"], domain=False, ticks=False,
                                labelColor=t["muted"], titleColor=t["muted"],
                                tickCount=5, labelFontSize=12, titleFontWeight="normal"))
@@ -151,22 +168,37 @@ def now_layer(now_str, t):
     return [rule, text]
 
 
-def line_chart(df, field, unit, models, colors, t, domain, now_str):
-    data = df[["t", "t_label", "model", field]].dropna()
+def line_chart(df, fields, unit, models, colors, t, domain, now_str, y_domain=None):
+    """fields: [(column, label), ...]; the first is drawn solid, the second dashed."""
+    parts = []
+    for col, label in fields:
+        d = df[["t", "t_label", "model", col]].rename(columns={col: "value"})
+        d["measure"] = label
+        parts.append(d)
+    data = pd.concat(parts, ignore_index=True).dropna(subset=["value"])
+    multi = len(fields) > 1
+    data["series"] = data["model"] + (" " + data["measure"] if multi else "")
+
     hover = alt.selection_point(fields=["t"], nearest=True, on="pointerover",
                                 clear="pointerout", empty=False)
     x = x_enc("t", domain, t)
-    y = y_enc(field, unit, t)
+    y = y_enc("value", unit, t, domain=y_domain)
     color = alt.Color("model:N", scale=alt.Scale(domain=MODELS, range=colors), legend=None)
+    dash = alt.StrokeDash("measure:N", legend=None,
+                          scale=alt.Scale(domain=[f[1] for f in fields],
+                                          range=[[1, 0], [5, 4]][:len(fields)]))
 
     base = alt.Chart(data).encode(x=x)
-    lines = base.mark_line(strokeWidth=2, interpolate="monotone").encode(y=y, color=color)
-    points = base.mark_point(size=80, filled=True, opacity=1).encode(
+    lines = base.mark_line(strokeWidth=2, interpolate="monotone").encode(
+        y=y, color=color, strokeDash=dash, detail="series:N")
+    points = base.mark_point(size=70, filled=True, opacity=1).encode(
         y=y, color=color).transform_filter(hover)
+    names = [f"{m} {label}" if multi else m for m in models for _, label in fields]
     tooltip = [alt.Tooltip("t_label:N", title="Local time")]
-    tooltip += [alt.Tooltip(f"{m}:Q", title=f"{m} ({unit})", format=".1f") for m in models]
+    tooltip += [alt.Tooltip(f"{n}:Q", title=f"{n} ({unit})", format=".0f" if unit == "%"
+                            else ".1f") for n in names if n in set(data["series"])]
     rule = (alt.Chart(data)
-            .transform_pivot("model", value=field, groupby=["t", "t_label"])
+            .transform_pivot("series", value="value", groupby=["t", "t_label"])
             .mark_rule(color=t["muted"], strokeWidth=1)
             .encode(x="t:T", opacity=alt.condition(hover, alt.value(0.5), alt.value(0)),
                     tooltip=tooltip)
@@ -239,8 +271,8 @@ st.markdown(f"""
   [data-testid="stMetricValue"] {{font-size: 1.9rem;}}
 </style>""", unsafe_allow_html=True)
 
-stations = load_stations()
-df_all = load_forecasts()
+stations = load_stations(file_signature([STATIONS_FILE]))
+df_all = load_forecasts(file_signature(list(DATA_DIR.glob("*/*/*/forecast.parquet"))))
 
 # ---------------------------------------------------------------- sidebar ---
 with st.sidebar:
@@ -250,8 +282,12 @@ with st.sidebar:
     else:
         station_ids = sorted(set(df_all["station_id"]) & set(stations)) or \
             sorted(df_all["station_id"].unique())
-    sid = st.radio("Station", station_ids,
-                   format_func=lambda s: stations.get(s, {}).get("name", s))
+    station_ids = sorted(station_ids, key=lambda s: stations.get(s, {}).get("name", s))
+    wanted = st.query_params.get("station")
+    sid = st.selectbox("Location", station_ids,
+                       index=station_ids.index(wanted) if wanted in station_ids else 0,
+                       format_func=lambda s: stations.get(s, {}).get("name", s))
+    st.query_params["station"] = sid
     available = [m for m in MODELS if not df_all.empty and m in set(df_all["model"])]
     models = st.pills("Models", MODELS, selection_mode="multi", default=available or MODELS)
     runs = []
@@ -259,9 +295,8 @@ with st.sidebar:
         runs = sorted(df_all.loc[df_all["station_id"] == sid, "run"].unique(), reverse=True)
     run_choice = st.selectbox("Forecast run (UTC)", ["Latest"] + runs,
                               help="Latest = newest stored run of each model")
-    c1, c2 = st.columns(2)
-    TEMP_UNIT = c1.segmented_control("Temperature", ["°C", "°F"], default="°C") or "°C"
-    WIND_UNIT = c2.segmented_control("Wind", ["m/s", "km/h"], default="km/h") or "km/h"
+    TEMP_UNIT = st.segmented_control("Temperature", ["°C", "°F"], default="°C") or "°C"
+    WIND_UNIT = st.segmented_control("Wind speed", ["km/h", "m/s"], default="km/h") or "km/h"
     RAIN_UNIT = "mm"
 
     st.divider()
@@ -280,6 +315,7 @@ with st.sidebar:
             "- **ICON** – " + MODEL_INFO["ICON"] + ", via [Open-Meteo](https://open-meteo.com)\n"
             "- Values are from the model grid point nearest to the station.\n"
             "- Rain is the total over the 6 hours before each time.\n"
+            "- Cloud cover is the total over all levels; gusts are 10 m peak wind.\n"
             "- Times are the station's local time.")
 
 if df_all.empty:
@@ -318,7 +354,10 @@ runs_of = {m: df.loc[df["model"] == m, "run"].iloc[0] for m in shown}
 # units
 df["temp"] = df["temperature_c"] * 9 / 5 + 32 if TEMP_UNIT == "°F" else df["temperature_c"]
 df["wind"] = df["wind_speed_ms"] * 3.6 if WIND_UNIT == "km/h" else df["wind_speed_ms"]
+df["gust"] = df["wind_gust_ms"] * 3.6 if WIND_UNIT == "km/h" else df["wind_gust_ms"]
 df["rain"] = df["precipitation_mm"]
+df["cloud"] = df["cloud_cover_pct"]
+df["humidity"] = df["humidity_pct"]
 df["t_local"] = wall_clock(df["valid_time"], tz)
 df["t"] = vega_time(df["t_local"])
 df["t_label"] = df["t_local"].dt.strftime("%a %d %b, %H:%M")
@@ -377,11 +416,23 @@ win_rain = df[(df["model"] == primary) & (df["valid_time"] > ref)
 c1, c2, c3 = st.columns(3)
 with c1.container(border=True):
     temp_now = at_time(primary, "temp", ref)
-    wind_now = at_time(primary, "wind", ref)
+    vals = {c: at_time(primary, c, ref) for c in ["wind", "gust", "cloud", "humidity"]}
+    rain_next = df[(df["model"] == primary) & (df["valid_time"] > ref)].head(1)["rain"].sum()
+    t_c = at_time(primary, "temperature_c", ref)
+    icon, desc = condition(rain_next, 99 if t_c is None else t_c,
+                           np.nan, np.nan if vals["cloud"] is None else vals["cloud"],
+                           night=in_range and not 6 <= now_local.hour < 19)
     st.metric(f"{ref_label} · {primary}",
-              f"{temp_now:.1f} {TEMP_UNIT}" if temp_now is not None else "–",
-              help="Interpolated between the 6-hourly forecast steps")
-    st.caption(f"Wind {wind_now:.0f} {WIND_UNIT}" if wind_now is not None else " ")
+              f"{icon} {temp_now:.1f} {TEMP_UNIT}" if temp_now is not None else "–",
+              help="Interpolated between the 6-hourly forecast steps. The condition "
+                   "uses cloud cover now and rain in the next 6 hours.")
+    bits = [desc]
+    if vals["wind"] is not None:
+        gust = f", gusts {vals['gust']:.0f}" if vals["gust"] is not None else ""
+        bits.append(f"wind {vals['wind']:.0f}{gust} {WIND_UNIT}")
+    if vals["humidity"] is not None:
+        bits.append(f"humidity {vals['humidity']:.0f}%")
+    st.caption(" · ".join(bits))
 with c2.container(border=True):
     if not win.empty:
         st.metric(f"Next 24 hours · {primary}",
@@ -412,14 +463,18 @@ dm = df[df["model"] == outlook_model].copy()
 dm["day"] = dm["t_local"].dt.normalize()
 dm["rain_day"] = (dm["t_local"] - pd.Timedelta(minutes=1)).dt.normalize()  # window end
 daily = dm.groupby("day").agg(tmin=("temp", "min"), tmax=("temp", "max"),
-                              wind=("wind", "max"), n=("temp", "count"))
+                              tmax_c=("temperature_c", "max"), wind=("wind", "max"),
+                              gust_ms=("wind_gust_ms", "max"), n=("temp", "count"))
 daily["rain"] = dm.groupby("rain_day")["rain"].sum(min_count=1).reindex(daily.index)
+daytime = dm[dm["t_local"].dt.hour.between(7, 19)]
+cloud_day = daytime.groupby("day")["cloud"].mean()
+daily["cloud"] = cloud_day.reindex(daily.index).fillna(dm.groupby("day")["cloud"].mean())
 daily = daily[daily["n"] >= 2]
 today = now_local.normalize()
 cards = []
 for day, r in daily.iterrows():
     rain = 0.0 if pd.isna(r["rain"]) else r["rain"]
-    icon, desc = day_icon(rain, r["tmax"], r["wind"], WIND_UNIT)
+    icon, desc = condition(rain, r["tmax_c"], r["gust_ms"], r["cloud"])
     name = "Today" if day == today else ("Tomorrow" if day == today + pd.Timedelta(days=1)
                                          else day.strftime("%a"))
     cards.append(
@@ -430,28 +485,85 @@ for day, r in daily.iterrows():
         f"<div class='meta'>💧 {rain:.1f} mm<br>💨 {r['wind']:.0f} {WIND_UNIT}</div></div>")
 st.markdown(f"<div class='days'>{''.join(cards)}</div>", unsafe_allow_html=True)
 st.caption(f"From {outlook_model} 6-hourly steps in local time: high/low of the steps, "
-           "rain summed per day, strongest wind.")
+           "rain summed per day, strongest wind, daytime cloud cover.")
 
 # ----------------------------------------------------------------- charts ---
 st.subheader("Hourly detail")
 st.markdown(legend_html(shown, color_of, runs_of, t), unsafe_allow_html=True)
-tab_t, tab_w, tab_r = st.tabs(["🌡️ Temperature", "💨 Wind", "💧 Rain"])
+tab_t, tab_w, tab_r, tab_c = st.tabs(
+    ["🌡️ Temperature", "💨 Wind", "💧 Rain", "☁️ Clouds & humidity"])
 with tab_t:
-    render(line_chart(df, "temp", TEMP_UNIT, shown, colors, t, domain, now_str))
+    render(line_chart(df, [("temp", "temperature")], TEMP_UNIT, shown, colors, t,
+                      domain, now_str))
 with tab_w:
-    render(line_chart(df, "wind", WIND_UNIT, shown, colors, t, domain, now_str))
+    render(line_chart(df, [("wind", "wind"), ("gust", "gusts")], WIND_UNIT, shown,
+                      colors, t, domain, now_str))
+    st.caption("Solid line = mean wind at 10 m, dashed = gusts.")
 with tab_r:
     render(rain_chart(df, shown, colors, t, domain, now_str))
     st.caption("Each bar is the rain total of the 6 hours before its right edge.")
+with tab_c:
+    render(line_chart(df, [("cloud", "cloud"), ("humidity", "humidity")], "%", shown,
+                      colors, t, domain, now_str, y_domain=[0, 100]))
+    st.caption("Solid line = total cloud cover, dashed = relative humidity at 2 m.")
 
 with st.expander("Data table"):
     table = pd.DataFrame({
         "Local time": df["t_local"], "Model": df["model"], "Run (UTC)": df["run"],
         "Lead (h)": df["lead_hours"], f"Temp ({TEMP_UNIT})": df["temp"].round(1),
-        f"Wind ({WIND_UNIT})": df["wind"].round(1), "Rain 6 h (mm)": df["rain"].round(1),
+        f"Wind ({WIND_UNIT})": df["wind"].round(1), f"Gusts ({WIND_UNIT})": df["gust"].round(1),
+        "Rain 6 h (mm)": df["rain"].round(1), "Cloud (%)": df["cloud"].round(0),
+        "Humidity (%)": df["humidity"].round(0),
     }).sort_values(["Local time", "Model"])
     st.dataframe(table, hide_index=True, width="stretch", column_config={
         "Local time": st.column_config.DatetimeColumn(format="ddd D MMM, HH:mm")})
     st.download_button("Download CSV", table.to_csv(index=False).encode(),
                        file_name=f"forecast_{sid}.csv", mime="text/csv",
                        icon=":material/download:")
+
+
+# ---------------------------------------------------------- all locations ---
+st.subheader("🌍 All locations")
+rows = []
+for other in station_ids:
+    info = stations.get(other, {"name": other})
+    o_tz = info.get("timezone", "UTC")
+    o = df_all[df_all["station_id"] == other]
+    if o.empty:
+        continue
+    o = o[o["model"] == ("GFS" if "GFS" in set(o["model"]) else o["model"].iloc[0])]
+    o = o[o["run_time"] == o["run_time"].max()].sort_values("valid_time")
+    if o.empty:
+        continue
+    o_local = wall_clock(o["valid_time"], o_tz)
+    today_o = now_utc.tz_convert(o_tz).tz_localize(None).normalize()
+    day_o = o[o_local.dt.normalize() == today_o]
+    nxt = o[o["valid_time"] >= now_utc].head(1)
+    if nxt.empty:
+        nxt = o.tail(1)
+    r = nxt.iloc[0]
+    o_ns = o["valid_time"].astype("datetime64[ns, UTC]").astype("int64").to_numpy()
+    now_ns = now_utc.as_unit("ns").value
+    temp_now_c = (float(np.interp(now_ns, o_ns, o["temperature_c"].to_numpy()))
+                  if o_ns[0] <= now_ns <= o_ns[-1] else r["temperature_c"])
+    rain24 = o[(o["valid_time"] > now_utc)
+               & (o["valid_time"] <= now_utc + pd.Timedelta(hours=24))]["precipitation_mm"].sum()
+    hour_o = now_utc.tz_convert(o_tz).hour
+    icon, desc = condition(rain24, r["temperature_c"], r["wind_gust_ms"], r["cloud_cover_pct"],
+                           night=not 6 <= hour_o < 19)
+    conv = (lambda c: c * 9 / 5 + 32) if TEMP_UNIT == "°F" else (lambda c: c)
+    rows.append({
+        "Location": f"{icon} {info.get('name', other)}",
+        "Local time": now_utc.tz_convert(o_tz).strftime("%a %H:%M"),
+        "Condition": desc,
+        f"Now ({TEMP_UNIT})": round(conv(temp_now_c), 1),
+        f"Today high ({TEMP_UNIT})": round(conv(day_o["temperature_c"].max()), 0)
+        if not day_o.empty else None,
+        f"Today low ({TEMP_UNIT})": round(conv(day_o["temperature_c"].min()), 0)
+        if not day_o.empty else None,
+        "Rain next 24 h (mm)": round(rain24, 1),
+    })
+if rows:
+    st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+    st.caption("Latest GFS run per location. Pick a location in the sidebar for details; "
+               "the page URL (?station=…) links straight to it.")

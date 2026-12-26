@@ -1,4 +1,10 @@
 [
-  {"station_id": "STN001", "name": "New York", "lat": 40.7128, "lon": -74.0060, "timezone": "America/New_York"},
-  {"station_id": "STN002", "name": "New Delhi", "lat": 28.6139, "lon": 77.2090, "timezone": "Asia/Kolkata"}
+  {"station_id": "STN001", "name": "New York",  "lat": 40.7128,  "lon": -74.0060, "timezone": "America/New_York"},
+  {"station_id": "STN002", "name": "New Delhi", "lat": 28.6139,  "lon": 77.2090,  "timezone": "Asia/Kolkata"},
+  {"station_id": "STN003", "name": "Mumbai",    "lat": 19.0760,  "lon": 72.8777,  "timezone": "Asia/Kolkata"},
+  {"station_id": "STN004", "name": "London",    "lat": 51.5072,  "lon": -0.1276,  "timezone": "Europe/London"},
+  {"station_id": "STN005", "name": "Dubai",     "lat": 25.2048,  "lon": 55.2708,  "timezone": "Asia/Dubai"},
+  {"station_id": "STN006", "name": "Singapore", "lat": 1.3521,   "lon": 103.8198, "timezone": "Asia/Singapore"},
+  {"station_id": "STN007", "name": "Tokyo",     "lat": 35.6762,  "lon": 139.6503, "timezone": "Asia/Tokyo"},
+  {"station_id": "STN008", "name": "Sydney",    "lat": -33.8688, "lon": 151.2093, "timezone": "Australia/Sydney"}
 ]
